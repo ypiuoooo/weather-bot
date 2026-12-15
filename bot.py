@@ -125,15 +125,17 @@ def get_user_coords(user_id):
 
 # ============ SUPABASE ============
 def save_auto_setting(user_id: int, send_time: str, enabled: bool = True):
+    print(f"TRYING TO SAVE: user={user_id}, time={send_time}, enabled={enabled}", flush=True)
     try:
         supabase.table("auto_settings").upsert({
             "user_id": user_id,
             "send_time": send_time,
             "enabled": enabled
-        }).execute()
+        }, on_conflict="user_id").execute()
+        print("SUPABASE SAVE OK", flush=True)
         return True
     except Exception as e:
-        print(f"SUPABASE SAVE ERROR: {repr(e)}")
+        print(f"SUPABASE SAVE ERROR: {repr(e)}", flush=True)
         return False
 
 
@@ -144,7 +146,7 @@ def get_auto_setting(user_id: int):
             return res.data[0]
         return None
     except Exception as e:
-        print(f"SUPABASE GET ERROR: {repr(e)}")
+        print(f"SUPABASE GET ERROR: {repr(e)}", flush=True)
         return None
 
 
@@ -153,7 +155,7 @@ def get_all_auto_settings():
         res = supabase.table("auto_settings").select("*").eq("enabled", True).execute()
         return res.data or []
     except Exception as e:
-        print(f"SUPABASE GET ALL ERROR: {repr(e)}")
+        print(f"SUPABASE GET ALL ERROR: {repr(e)}", flush=True)
         return []
 
 
@@ -211,7 +213,7 @@ async def send_daily_report(user_id: int):
     try:
         await bot.send_message(user_id, text, parse_mode="Markdown")
     except Exception as e:
-        print(f"Ошибка отправки автоотчёта {user_id}: {e}")
+        print(f"Ошибка отправки автоотчёта {user_id}: {e}", flush=True)
 
 
 async def check_and_send_auto():
@@ -726,7 +728,7 @@ async def main():
     await set_commands()
     scheduler.add_job(check_and_send_auto, CronTrigger(minute="*"))
     scheduler.start()
-    print("Бот запущен! Иди в Telegram и напиши ему /start")
+    print("Бот запущен! Иди в Telegram и напиши ему /start", flush=True)
     await dp.start_polling(bot, handle_signals=False)
 
 
