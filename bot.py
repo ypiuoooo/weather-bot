@@ -133,7 +133,7 @@ def save_auto_setting(user_id: int, send_time: str, enabled: bool = True):
         }).execute()
         return True
     except Exception as e:
-        print(f"Ошибка сохранения в Supabase: {e}")
+        print(f"SUPABASE SAVE ERROR: {repr(e)}")
         return False
 
 
@@ -144,7 +144,7 @@ def get_auto_setting(user_id: int):
             return res.data[0]
         return None
     except Exception as e:
-        print(f"Ошибка чтения из Supabase: {e}")
+        print(f"SUPABASE GET ERROR: {repr(e)}")
         return None
 
 
@@ -153,7 +153,7 @@ def get_all_auto_settings():
         res = supabase.table("auto_settings").select("*").eq("enabled", True).execute()
         return res.data or []
     except Exception as e:
-        print(f"Ошибка чтения всех настроек: {e}")
+        print(f"SUPABASE GET ALL ERROR: {repr(e)}")
         return []
 
 
