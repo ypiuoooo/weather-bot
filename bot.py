@@ -75,6 +75,11 @@ def mood_emoji(temp: int) -> str:
 
 
 async def geocode(city: str):
+    # Специальная проверка для Красного Кута (Саратовская область)
+    if "красный кут" in city.lower():
+        return DEFAULT_LAT, DEFAULT_LON, "Красный Кут"
+
+    # Если пользователь ввёл "Город, Область" — передаём как есть
     url = f"http://api.openweathermap.org/geo/1.0/direct?q={city}&limit=5&appid={WEATHER_KEY}&lang=ru"
     async with aiohttp.ClientSession() as session:
         async with session.get(url) as resp:
@@ -255,7 +260,8 @@ async def cmd_help(message: types.Message):
         "/city — другой город\n"
         "/setcity — сохранить город\n"
         "/auto — автоотправка\n"
-        "/help — помощь",
+        "/help — помощь\n\n"
+        "💡 Совет: если город повторяется, пиши через запятую с областью: «Саратов, Саратовская обл».",
         reply_markup=main_keyboard
     )
 
@@ -588,14 +594,14 @@ async def cmd_multi(message: types.Message):
 @dp.message(lambda m: m.text == "🏙 Другой город")
 async def cmd_city(message: types.Message):
     user_state[message.from_user.id] = "waiting_city"
-    await message.answer("🏙 Напиши название города (например, Москва):", reply_markup=main_keyboard)
+    await message.answer("🏙 Напиши название города (например, Москва):\n💡 Если город повторяется, пиши с областью через запятую: «Саратов, Саратовская обл».", reply_markup=main_keyboard)
 
 
 @dp.message(Command("setcity"))
 @dp.message(lambda m: m.text == "💾 Мой город")
 async def cmd_setcity(message: types.Message):
     user_state[message.from_user.id] = "waiting_setcity"
-    await message.answer("💾 Напиши название своего города, и я запомню его как основной:", reply_markup=main_keyboard)
+    await message.answer("💾 Напиши название своего города (можно с областью через запятую), и я запомню его как основной:", reply_markup=main_keyboard)
 
 
 @dp.message(Command("auto"))
