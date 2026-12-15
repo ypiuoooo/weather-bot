@@ -1,5 +1,6 @@
 import os
 import threading
+import asyncio
 from flask import Flask
 from bot import main as bot_main
 
@@ -14,8 +15,9 @@ def health():
     return "OK"
 
 def run_bot():
-    import asyncio
-    asyncio.run(bot_main())
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(bot_main())
 
 if __name__ == "__main__":
     thread = threading.Thread(target=run_bot, daemon=True)

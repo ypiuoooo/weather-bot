@@ -609,7 +609,7 @@ async def set_commands():
 async def main():
     await set_commands()
     print("Бот запущен! Иди в Telegram и напиши ему /start")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, handle_signals=False)
 
 
 if __name__ == "__main__":
