@@ -5,11 +5,16 @@ from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, BotCommand
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from supabase import create_client, Client
 
-# ============ КЛЮЧИ БЕРУТСЯ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ============
+# ============ КЛЮЧИ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ============
 BOT_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 WEATHER_KEY = os.environ.get("WEATHER_KEY")
-# =============================================================
+SUPABASE_URL = os.environ.get("SUPABASE_URL")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
+# =====================================================
 
 DEFAULT_LAT = 50.94
 DEFAULT_LON = 46.97
@@ -17,6 +22,9 @@ DEFAULT_CITY = "Красный Кут"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+scheduler = AsyncIOScheduler(timezone="Europe/Saratov")
 
 user_city = {}
 user_state = {}
@@ -29,7 +37,8 @@ main_keyboard = ReplyKeyboardMarkup(
         [KeyboardButton(text="🎉 Выходные"), KeyboardButton(text="🌅 Солнце")],
         [KeyboardButton(text="🌫 Воздух"), KeyboardButton(text="👕 Что надеть")],
         [KeyboardButton(text="🗺 Несколько городов"), KeyboardButton(text="🏙 Другой город")],
-        [KeyboardButton(text="💾 Мой город"), KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="💾 Мой город"), KeyboardButton(text="⏰ Автоотправка")],
+        [KeyboardButton(text="ℹ️ Помощь")],
     ],
     resize_keyboard=True
 )
@@ -74,12 +83,10 @@ async def geocode(city: str):
             data = await resp.json()
             if not data:
                 return None
-
             for item in data:
                 if item.get("country") == "RU":
                     name_ru = item.get("local_names", {}).get("ru") or item["name"]
                     return item["lat"], item["lon"], clean_city_name(name_ru)
-
             item = data[0]
             name_ru = item.get("local_names", {}).get("ru") or item["name"]
             return item["lat"], item["lon"], clean_city_name(name_ru)
@@ -116,6 +123,107 @@ def get_user_coords(user_id):
     return user_city.get(user_id, (DEFAULT_LAT, DEFAULT_LON, DEFAULT_CITY))
 
 
+# ============ SUPABASE ============
+def save_auto_setting(user_id: int, send_time: str, enabled: bool = True):
+    try:
+        supabase.table("auto_settings").upsert({
+            "user_id": user_id,
+            "send_time": send_time,
+            "enabled": enabled
+        }).execute()
+        return True
+    except Exception as e:
+        print(f"Ошибка сохранения в Supabase: {e}")
+        return False
+
+
+def get_auto_setting(user_id: int):
+    try:
+        res = supabase.table("auto_settings").select("*").eq("user_id", user_id).execute()
+        if res.data:
+            return res.data[0]
+        return None
+    except Exception as e:
+        print(f"Ошибка чтения из Supabase: {e}")
+        return None
+
+
+def get_all_auto_settings():
+    try:
+        res = supabase.table("auto_settings").select("*").eq("enabled", True).execute()
+        return res.data or []
+    except Exception as e:
+        print(f"Ошибка чтения всех настроек: {e}")
+        return []
+
+
+# ============ АВТООТПРАВКА ============
+async def send_daily_report(user_id: int):
+    lat, lon, name = get_user_coords(user_id)
+    cur = await get_current(lat, lon)
+    forecast = await get_forecast(lat, lon)
+
+    if not cur:
+        return
+
+    temp = round(cur["main"]["temp"])
+    feels = round(cur["main"]["feels_like"])
+    desc = cur["weather"][0]["description"].capitalize()
+    wind = cur["wind"]["speed"]
+    gust = cur.get("wind", {}).get("gust", 0)
+
+    rain_mm = 0
+    snow_mm = 0
+    pop_max = 0
+    if forecast and forecast.get("list"):
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_items = [i for i in forecast["list"] if datetime.fromtimestamp(i["dt"]).strftime("%Y-%m-%d") == today_str]
+        if today_items:
+            pop_max = round(max(i.get("pop", 0) for i in today_items) * 100)
+            rain_mm = sum(i.get("rain", {}).get("3h", 0) for i in today_items)
+            snow_mm = sum(i.get("snow", {}).get("3h", 0) for i in today_items)
+
+    if feels >= 25:
+        advice = "🔥 Жарко. Футболка, шорты, сандалии."
+    elif feels >= 18:
+        advice = "😎 Тепло. Футболка с длинным рукавом, джинсы."
+    elif feels >= 10:
+        advice = "🍃 Прохладно. Куртка или свитер."
+    elif feels >= 0:
+        advice = "❄️ Холодно. Тёплая куртка, шапка, перчатки."
+    else:
+        advice = "🥶 Очень холодно! Зимняя куртка, шапка, шарф."
+
+    text = (
+        f"☀️ **Доброе утро! Погода на сегодня: {name}**\n\n"
+        f"{mood_emoji(temp)}\n"
+        f"🌡 Сейчас: {temp}°C (ощущается как {feels}°C)\n"
+        f"☁️ {desc}\n"
+        f"💨 Ветер: {wind} м/с" + (f" (порывы до {gust})" if gust else "") + "\n"
+        f"🌧 Осадки: вероятность {pop_max}%"
+    )
+    if rain_mm > 0:
+        text += f", дождь ~{round(rain_mm, 1)} мм"
+    if snow_mm > 0:
+        text += f", снег ~{round(snow_mm, 1)} мм"
+    text += f"\n\n👕 **Что надеть:** {advice}"
+
+    try:
+        await bot.send_message(user_id, text, parse_mode="Markdown")
+    except Exception as e:
+        print(f"Ошибка отправки автоотчёта {user_id}: {e}")
+
+
+async def check_and_send_auto():
+    now = datetime.now()
+    current_time = now.strftime("%H:%M")
+    settings = get_all_auto_settings()
+    for s in settings:
+        if s["send_time"] == current_time:
+            await send_daily_report(s["user_id"])
+
+
+# ============ ХЕНДЛЕРЫ ============
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     lat, lon, name = get_user_coords(message.from_user.id)
@@ -134,17 +242,18 @@ async def cmd_help(message: types.Message):
         "/now — сейчас\n"
         "/tomorrow — завтра\n"
         "/week — 5 дней\n"
-        "/hourly — по часам (шаг 3ч)\n"
-        "/day — по времени суток (утро/день/вечер/ночь)\n"
-        "/sun — восход/закат/долгота дня\n"
-        "/rain — будет ли дождь в ближайшие 3 часа\n"
-        "/weekend — суббота и воскресенье\n"
+        "/hourly — по часам\n"
+        "/day — по времени суток\n"
+        "/sun — восход/закат\n"
+        "/rain — дождь\n"
+        "/weekend — выходные\n"
         "/advice — что надеть\n"
-        "/air — качество воздуха\n"
-        "/multi — несколько городов сразу\n"
-        "/city — спросить погоду в другом городе\n"
-        "/setcity — сохранить город по умолчанию\n"
-        "/help — это меню",
+        "/air — воздух\n"
+        "/multi — несколько городов\n"
+        "/city — другой город\n"
+        "/setcity — сохранить город\n"
+        "/auto — автоотправка\n"
+        "/help — помощь",
         reply_markup=main_keyboard
     )
 
@@ -157,7 +266,6 @@ async def cmd_now(message: types.Message):
     if not cur:
         await message.answer("⚠️ Не получилось получить погоду.")
         return
-
     temp = round(cur["main"]["temp"])
     feels = round(cur["main"]["feels_like"])
     desc = cur["weather"][0]["description"].capitalize()
@@ -165,7 +273,6 @@ async def cmd_now(message: types.Message):
     humidity = cur["main"]["humidity"]
     rain = cur.get("rain", {}).get("1h", 0)
     snow = cur.get("snow", {}).get("1h", 0)
-
     text = (
         f"🌡 **Подробно: {name}**\n\n"
         f"{mood_emoji(temp)}\n"
@@ -180,7 +287,6 @@ async def cmd_now(message: types.Message):
         text += f"❄️ Осадки (снег): {snow} мм\n"
     if rain == 0 and snow == 0:
         text += "☀️ Осадков сейчас нет\n"
-
     await message.answer(text, parse_mode="Markdown", reply_markup=main_keyboard)
 
 
@@ -192,19 +298,16 @@ async def cmd_tomorrow(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     tomorrow_date = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     items = [i for i in forecast["list"] if datetime.fromtimestamp(i["dt"]).strftime("%Y-%m-%d") == tomorrow_date]
     if not items:
         await message.answer("⚠️ Нет данных на завтра.")
         return
-
     tmin = round(min(i["main"]["temp_min"] for i in items))
     tmax = round(max(i["main"]["temp_max"] for i in items))
     descs = list(dict.fromkeys([i["weather"][0]["description"].capitalize() for i in items]))[:2]
     wind_avg = round(sum(i["wind"]["speed"] for i in items) / len(items), 1)
     pop = round(max(i.get("pop", 0) for i in items) * 100)
-
     text = (
         f"📆 **Погода на завтра: {name}**\n\n"
         f"{mood_emoji(tmax)}\n"
@@ -224,7 +327,6 @@ async def cmd_week(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     days = {}
     for item in forecast["list"]:
         date = datetime.fromtimestamp(item["dt"]).strftime("%Y-%m-%d")
@@ -235,7 +337,6 @@ async def cmd_week(message: types.Message):
         desc = item["weather"][0]["description"].capitalize()
         if desc not in days[date]["desc"]:
             days[date]["desc"].append(desc)
-
     days_ru = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     text = f"🌤 **Погода в {name}:**\n\n"
     for i, (date_str, info) in enumerate(days.items()):
@@ -246,7 +347,6 @@ async def cmd_week(message: types.Message):
         tmax = round(max(info["max"]))
         desc = ", ".join(info["desc"][:2])
         text += f"📅 {days_ru[dt.weekday()]} ({dt.strftime('%d.%m')}): {tmin}..{tmax}°, {desc}\n"
-
     await message.answer(text, parse_mode="Markdown", reply_markup=main_keyboard)
 
 
@@ -258,7 +358,6 @@ async def cmd_hourly(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     now = datetime.now()
     upcoming = forecast["list"][:8]
     text = f"🕒 **Почасовой прогноз (шаг 3ч): {name}**\n\n"
@@ -288,7 +387,6 @@ async def cmd_day(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     periods = {
         "🌅 Утро": (6, 11),
         "☀️ День": (12, 17),
@@ -296,7 +394,6 @@ async def cmd_day(message: types.Message):
         "🌙 Ночь": (23, 5),
     }
     result = {k: {"temp": [], "desc": []} for k in periods}
-
     for item in forecast["list"][:8]:
         dt = datetime.fromtimestamp(item["dt"])
         hour = dt.hour
@@ -308,7 +405,6 @@ async def cmd_day(message: types.Message):
                 if desc not in result[label]["desc"]:
                     result[label]["desc"].append(desc)
                 break
-
     text = f"⏰ **Погода по времени суток: {name}**\n\n"
     for label, info in result.items():
         if info["temp"]:
@@ -327,12 +423,10 @@ async def cmd_sun(message: types.Message):
     if not cur:
         await message.answer("⚠️ Не получилось получить погоду.")
         return
-
     sunrise = datetime.fromtimestamp(cur["sys"]["sunrise"])
     sunset = datetime.fromtimestamp(cur["sys"]["sunset"])
     day_len = sunset - sunrise
     hours, minutes = divmod(int(day_len.total_seconds()) // 60, 60)
-
     text = (
         f"🌅 **Солнце: {name}**\n\n"
         f"🌄 Восход: {sunrise.strftime('%H:%M')}\n"
@@ -350,7 +444,6 @@ async def cmd_rain(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     upcoming = forecast["list"][:2]
     rain_found = False
     text = f"🌧 **Будет ли дождь в {name} в ближайшие 3 часа?**\n\n"
@@ -377,14 +470,12 @@ async def cmd_weekend(message: types.Message):
     if not forecast:
         await message.answer("⚠️ Не получилось получить прогноз.")
         return
-
     today = datetime.now().date()
     days_ahead_sat = (5 - today.weekday()) % 7
     if days_ahead_sat == 0:
         days_ahead_sat = 7
     saturday = today + timedelta(days=days_ahead_sat)
     sunday = saturday + timedelta(days=1)
-
     days = {}
     for item in forecast["list"]:
         date = datetime.fromtimestamp(item["dt"]).date()
@@ -396,11 +487,9 @@ async def cmd_weekend(message: types.Message):
             desc = item["weather"][0]["description"].capitalize()
             if desc not in days[date]["desc"]:
                 days[date]["desc"].append(desc)
-
     if not days:
         await message.answer("⚠️ В прогнозе пока нет данных на выходные (API даёт только 5 дней вперед).")
         return
-
     text = f"🎉 **Погода на выходные: {name}**\n\n"
     days_ru = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     for date, info in sorted(days.items()):
@@ -420,16 +509,13 @@ async def cmd_advice(message: types.Message):
     if not cur:
         await message.answer("⚠️ Не получилось получить погоду.")
         return
-
     temp = round(cur["main"]["temp"])
     wind = cur["wind"]["speed"]
     gust = cur.get("wind", {}).get("gust", 0)
     feels = round(cur["main"]["feels_like"])
-
     pop = 0
     if forecast and forecast.get("list"):
         pop = round(forecast["list"][0].get("pop", 0) * 100)
-
     if feels >= 25:
         advice = "🔥 Жарко. Футболка, шорты, сандалии. Не забудь воду и головной убор!"
     elif feels >= 18:
@@ -440,7 +526,6 @@ async def cmd_advice(message: types.Message):
         advice = "❄️ Холодно. Тёплая куртка, шапка, перчатки. Обувь по погоде."
     else:
         advice = "🥶 Очень холодно! Зимняя куртка, шапка, шарф, перчатки, тёплая обувь."
-
     notes = []
     if wind > 5 or gust > 8:
         notes.append(f"💨 Ветер {wind} м/с" + (f" (порывы до {gust})" if gust else "") + " — оденься теплее.")
@@ -448,7 +533,6 @@ async def cmd_advice(message: types.Message):
         notes.append(f"☔ Высокая вероятность дождя ({pop}%) — возьми зонт.")
     elif pop > 20:
         notes.append(f"🌦 Возможен небольшой дождь ({pop}%) — лучше взять зонт.")
-
     text = (
         f"👕 **Совет: {name}**\n\n"
         f"{mood_emoji(temp)}\n"
@@ -468,11 +552,9 @@ async def cmd_air(message: types.Message):
     if not data or not data.get("list"):
         await message.answer("⚠️ Не получилось получить данные о воздухе.")
         return
-
     item = data["list"][0]
     aqi = item["main"]["aqi"]
     comp = item["components"]
-
     aqi_desc = {
         1: "🟢 Отличный",
         2: "🟡 Хороший",
@@ -480,7 +562,6 @@ async def cmd_air(message: types.Message):
         4: "🔴 Плохой",
         5: "🟣 Очень плохой",
     }.get(aqi, "❓ Неизвестно")
-
     text = (
         f"🌫 **Воздух: {name}**\n\n"
         f"Качество: {aqi_desc} (AQI {aqi})\n"
@@ -513,6 +594,24 @@ async def cmd_city(message: types.Message):
 async def cmd_setcity(message: types.Message):
     user_state[message.from_user.id] = "waiting_setcity"
     await message.answer("💾 Напиши название своего города, и я запомню его как основной:", reply_markup=main_keyboard)
+
+
+@dp.message(Command("auto"))
+@dp.message(lambda m: m.text == "⏰ Автоотправка")
+async def cmd_auto(message: types.Message):
+    setting = get_auto_setting(message.from_user.id)
+    if setting and setting.get("enabled"):
+        await message.answer(
+            f"⏰ Автоотправка включена на **{setting['send_time']}**.\n"
+            "Чтобы изменить время — напиши новое (например, `07:00`).\n"
+            "Чтобы отключить — напиши `выкл`."
+        )
+    else:
+        await message.answer(
+            "⏰ Автоотправка выключена.\n"
+            "Напиши время в формате `ЧЧ:ММ` (например, `07:00`), чтобы включить."
+        )
+    user_state[message.from_user.id] = "waiting_auto_time"
 
 
 @dp.message(lambda m: m.from_user.id in user_state)
@@ -566,7 +665,6 @@ async def handle_text(message: types.Message):
         if not cities:
             await message.answer("❌ Не понял города. Попробуй ещё раз через запятую.")
             return
-
         lines = ["🗺 **Погода в городах:**\n"]
         for c in cities[:5]:
             geo = await geocode(c)
@@ -583,6 +681,23 @@ async def handle_text(message: types.Message):
             desc = cur["weather"][0]["description"].capitalize()
             lines.append(f"🏙 **{name}**: {temp}°C (ощущается {feels}°C), {desc}")
         await message.answer("\n".join(lines), parse_mode="Markdown", reply_markup=main_keyboard)
+
+    elif state == "waiting_auto_time":
+        if text_in.lower() in ("выкл", "off", "отключить"):
+            save_auto_setting(uid, "00:00", enabled=False)
+            user_state.pop(uid, None)
+            await message.answer("✅ Автоотправка отключена.")
+            return
+        try:
+            datetime.strptime(text_in, "%H:%M")
+        except ValueError:
+            await message.answer("❌ Неверный формат. Напиши время как `07:00` или `выкл`.")
+            return
+        if save_auto_setting(uid, text_in, enabled=True):
+            user_state.pop(uid, None)
+            await message.answer(f"✅ Сохранил! Буду присылать погоду каждый день в **{text_in}**.")
+        else:
+            await message.answer("⚠️ Ошибка сохранения. Попробуй позже.")
 
 
 async def set_commands():
@@ -601,6 +716,7 @@ async def set_commands():
         BotCommand(command="multi", description="Несколько городов"),
         BotCommand(command="city", description="Погода в другом городе"),
         BotCommand(command="setcity", description="Сохранить мой город"),
+        BotCommand(command="auto", description="Автоотправка погоды"),
         BotCommand(command="help", description="Помощь"),
     ]
     await bot.set_my_commands(commands)
@@ -608,6 +724,8 @@ async def set_commands():
 
 async def main():
     await set_commands()
+    scheduler.add_job(check_and_send_auto, CronTrigger(minute="*"))
+    scheduler.start()
     print("Бот запущен! Иди в Telegram и напиши ему /start")
     await dp.start_polling(bot, handle_signals=False)
 
